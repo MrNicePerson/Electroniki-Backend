@@ -260,6 +260,11 @@ apiRouter.post('/auth/register-shop', async (req, res) => {
       shop: result.shop,
     });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({
+        error: 'An account with this email already exists. Please sign in or use another email.',
+      });
+    }
     return res.status(500).json({ error: 'Could not register shop.' });
   }
 });
@@ -549,7 +554,6 @@ apiRouter.post('/admin/shops', async (req, res, next) => {
   try {
     const { shopName, ownerName, email, password, phone = '', whatsapp = '', city = '', address = '', geminiApiKey = '' } = req.body || {};
     const cleanShop = String(shopName || '').trim();
-    if (!cleanShop || cleanShop.length > 120) return res.status(400).json({ error: 'Enter a shop name between 1 and 120 characters.' });
     const cleanOwner = String(ownerName || '').trim();
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanPassword = String(password || '');
@@ -639,6 +643,9 @@ apiRouter.post('/admin/users', async (req, res, next) => {
     await logAudit(cleanShopId, req.user, 'platform_user_created', 'User', created.id, `Platform admin created ${role} account for ${cleanEmail}`);
     return res.status(201).json({ user: serializeAdminUser(created, shop.name) });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'This email already has an account. Use another email.' });
+    }
     return next(err);
   }
 });
@@ -697,27 +704,13 @@ apiRouter.put('/admin/users/:id', async (req, res, next) => {
     await logAudit(target.shopId, req.user, 'platform_user_updated', 'User', target.id, `Platform admin updated user ${updated.email} (${updated.active ? 'active' : 'deactivated'})`);
     return res.json({ user: serializeAdminUser(updated, shop.name) });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'This email already has an account.' });
+    }
     return next(err);
   }
 });
 
-apiRouter.delete('/admin/users/:id', async (req, res, next) => {
-  try {
-    const target = await db.User.findById(req.params.id);
-    if (!target || target.role === 'super_admin') return res.status(404).json({ error: 'Managed shop user not found.' });
-    if (target.role === 'owner' && target.active !== false) {
-      const owners = await db.User.find({ shopId: target.shopId, role: 'owner' });
-      if (owners.filter((owner) => owner.id !== target.id && owner.active !== false).length === 0) {
-        return res.status(400).json({ error: 'Add or activate another shop owner before deleting the last active owner.' });
-      }
-    }
-    await db.User.deleteOne({ _id: target.id });
-    await logAudit(target.shopId, req.user, 'platform_user_deleted', 'User', target.id, `Platform admin removed access for ${target.email}`);
-    return res.json({ ok: true, deletedUserId: target.id });
-  } catch (err) {
-    return next(err);
-  }
-});
 apiRouter.use((req, res, next) => {
   if (req.user?.role === 'super_admin') {
     return res.status(403).json({ error: 'Super Admin accounts can only use platform administration routes.' });
@@ -1045,6 +1038,9 @@ apiRouter.post('/users', requireOwner, async (req, res) => {
       },
     });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'A user with this email already exists.' });
+    }
     return res.status(500).json({ error: 'Failed to create user.' });
   }
 });
@@ -1105,6 +1101,9 @@ apiRouter.put('/users/:id', requireOwner, async (req, res) => {
       },
     });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'A user with this email already exists.' });
+    }
     return res.status(500).json({ error: 'Failed to update user.' });
   }
 });
@@ -1544,6 +1543,20 @@ apiRouter.put('/sales/:invoiceNo', async (req, res) => {
   }
 });
 
+// Next invoice number for a shop = highest existing trailing number + 1, with a
+// historical floor of 1085. Deriving from the maximum (not the row count) keeps
+// numbers unique after a sale is deleted, and makes the duplicate-key retry in
+// POST /sales converge: each retry sees the number a concurrent sale just took.
+async function nextInvoiceNumber(shopId, prefix) {
+  const sales = await db.Sale.find({ shopId });
+  let maxSeq = 1085;
+  for (const sale of sales) {
+    const match = String(sale.invoiceNo || '').match(/(\d+)\s*$/);
+    if (match) maxSeq = Math.max(maxSeq, Number(match[1]));
+  }
+  return `${prefix}-${maxSeq + 1}`;
+}
+
 apiRouter.post('/sales', async (req, res) => {
   try {
     const {
@@ -1640,7 +1653,10 @@ apiRouter.post('/sales', async (req, res) => {
       return res.status(400).json({ error: 'Received payment cannot exceed the invoice total.' });
     }
 
-    const result = await runInTransaction(async () => {
+    let result;
+    for (let invoiceAttempt = 0; invoiceAttempt < 5; invoiceAttempt += 1) {
+      try {
+        result = await runInTransaction(async () => {
       // 1. Resolve or upsert Customer
       let resolvedCustomer = null;
       if (customerId && customerId !== 'walkin' && customerId !== 'new') {
@@ -1714,10 +1730,11 @@ apiRouter.post('/sales', async (req, res) => {
         });
       }
 
-      // 2. Generate Invoice Number
+      // 2. Generate Invoice Number (highest existing + 1). The unique index on
+      //    { shopId, invoiceNo } and the retry loop below guard against two
+      //    concurrent sales claiming the same number.
       const prefix = req.shop?.invoicePrefix || 'INV';
-      const existingSalesCount = await db.Sale.count({ shopId: req.shopId });
-      const invoiceNo = `${prefix}-${1085 + existingSalesCount + 1}`;
+      const invoiceNo = await nextInvoiceNumber(req.shopId, prefix);
       const todayDate = pakistanDateString();
 
       // 3. Decrement Product Stock & Record Stock Movements
@@ -1803,7 +1820,6 @@ apiRouter.post('/sales', async (req, res) => {
           planNo: `PLAN-${invoiceNo.replace(/^[A-Z]+-/, '')}`,
           saleId: sale.id,
           invoiceNo: sale.invoiceNo,
-          padNo: sale.padNo || '',
           customerId: resolvedCustomer?.id || 'walkin',
           customerName: custName,
           installmentDetails: {
@@ -1906,7 +1922,15 @@ apiRouter.post('/sales', async (req, res) => {
       );
 
       return { sale, plan: createdPlan, customer: resolvedCustomer };
-    });
+        });
+        break;
+      } catch (err) {
+        // A duplicate invoice number means a concurrent sale claimed it first.
+        // Recompute from the new highest number and retry a few times.
+        if (err?.code === 11000 && invoiceAttempt < 4) continue;
+        throw err;
+      }
+    }
 
     return res.status(201).json(result);
   } catch (err) {
@@ -2037,7 +2061,6 @@ apiRouter.post('/installments/plans', async (req, res) => {
         planNo,
         saleId: sale.id,
         invoiceNo: sale.invoiceNo,
-        padNo: sale.padNo || '',
         customerId: customer.id,
         customerName: customer.name,
         installmentDetails: {
@@ -2122,17 +2145,13 @@ apiRouter.put('/installments/:planId', async (req, res) => {
   try {
     const existing = await db.InstallmentPlan.findOne({ _id: req.params.planId, shopId: req.shopId });
     if (!existing) return res.status(404).json({ error: 'Installment plan not found.' });
-    let body = req.body || {};
-    if (typeof body === 'string') {
-      try { body = JSON.parse(body); } catch { return res.status(400).json({ error: 'Invalid installment plan update data.' }); }
-    }
+    const body = req.body || {};
     const months = body.months === undefined ? Number(existing.months) : Number(body.months);
     const monthlyAmount = body.monthlyAmount === undefined ? num(existing.monthlyAmount) : Number(body.monthlyAmount);
     if (!Number.isSafeInteger(months) || months < 1 || months > 60 || !Number.isFinite(monthlyAmount) || monthlyAmount < 0 ||
         body.startDate !== undefined && !isValidDateOnly(body.startDate) || body.nextDueDate !== undefined && !isValidDateOnly(body.nextDueDate)) {
       return res.status(400).json({ error: 'Enter valid dates, 1–60 months, and a non-negative monthly amount.' });
     }
-    if (body.padNo !== undefined && String(body.padNo).length > 80 || body.productSummary !== undefined && String(body.productSummary).length > 1000) return res.status(400).json({ error: 'Pad number or product details are too long.' });
     const details = existing.installmentDetails || {};
     const customer = { ...(details.customer || {}) };
     const guarantor = { ...(details.guarantor || {}) };
@@ -2150,12 +2169,10 @@ apiRouter.put('/installments/:planId', async (req, res) => {
       phone: customer.phone || '', whatsapp: customer.whatsapp || '', cnic: customer.cnic || '', address: customer.address || '',
       guarantor: guarantor.name || '', guarantorPhone: guarantor.phone || '', guarantorCnic: guarantor.cnic || '', guarantorAddress: guarantor.address || '',
       months, monthlyAmount,
-      ...(body.productSummary !== undefined ? { productSummary: String(body.productSummary || '').trim() } : {}),
       startDate: nextPlanDetails.startDate || existing.startDate,
       nextDueDate: nextPlanDetails.nextDueDate || existing.nextDueDate,
       installmentDetails: { ...details, customer, guarantor, plan: nextPlanDetails },
     });
-    if (body.padNo !== undefined && existing.saleId) await db.Sale.updateOne({ _id: existing.saleId, shopId: req.shopId }, { padNo: String(body.padNo || '').trim() });
     await logAudit(req.shopId, req.user, 'installment_plan_edited', 'InstallmentPlan', existing.id,
       `Updated customer or schedule details for installment plan ${existing.planNo || existing.invoiceNo}`);
     return res.json({ plan: updated });
@@ -2172,12 +2189,16 @@ apiRouter.delete('/installments/:planId', async (req, res) => {
       db.InstallmentPayment.find({ shopId: req.shopId, planId: plan.id }),
       plan.saleId ? db.Sale.findOne({ _id: plan.saleId, shopId: req.shopId }) : null,
     ]);
-    await db.InstallmentPlan.updateOne({ _id: plan.id, shopId: req.shopId }, {
-      status: 'Archived', whatsappReminderEnabled: false,
+    if (payments.length || num(plan.advancePaid) > 0 || sale && ((sale.items || []).length > 0 || num(sale.paid) > 0 || num(sale.cashCollected) > 0 || num(sale.bankCollected) > 0)) {
+      return res.status(409).json({ error: 'This plan has received money, payments, or product sales. Keep it so the ledger and invoice history remain complete.' });
+    }
+    await runInTransaction(async () => {
+      await db.InstallmentPlan.deleteOne({ _id: plan.id, shopId: req.shopId });
+      if (sale) await db.Sale.deleteOne({ _id: sale.id, shopId: req.shopId });
+      await logAudit(req.shopId, req.user, 'installment_plan_deleted', 'InstallmentPlan', plan.id,
+        `Deleted unpaid installment plan ${plan.planNo || plan.invoiceNo}`);
     });
-    await logAudit(req.shopId, req.user, 'installment_plan_archived', 'InstallmentPlan', plan.id,
-      `Archived installment plan ${plan.planNo || plan.invoiceNo}; its sale and ${payments.length} payment records were retained`);
-    return res.json({ ok: true, archived: true });
+    return res.json({ ok: true });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Failed to delete installment plan.' });
   }
@@ -2230,28 +2251,51 @@ apiRouter.post('/installments/:planId/pay', async (req, res) => {
     if (!plan) {
       plan = await db.InstallmentPlan.findOne({ invoiceNo: req.params.planId, shopId: req.shopId });
     }
-    if (!plan || plan.status === 'Archived') {
-      return res.status(404).json({ error: 'Active installment plan not found.' });
-    }
 
     const calc = calculateInstallmentPayment({ plan, amount });
     if (!calc.valid) {
       return res.status(400).json({ error: calc.error });
     }
     const result = await runInTransaction(async () => {
-      const nextDue = new Date(plan.nextDueDate || Date.now());
+      // Re-read and recompute inside the transaction. Two payments arriving at
+      // once must not both derive a new balance from the same stale figure; on a
+      // write conflict MongoDB retries this body, which then sees the committed
+      // balance. The conditional update below rejects a stale write outright.
+      const freshPlan = await db.InstallmentPlan.findOne({ _id: plan.id, shopId: req.shopId });
+      const calc = calculateInstallmentPayment({ plan: freshPlan, amount });
+      if (!calc.valid) {
+        const error = new Error(calc.error);
+        error.status = 400;
+        throw error;
+      }
+
+      const nextDue = new Date(freshPlan.nextDueDate || Date.now());
       nextDue.setMonth(nextDue.getMonth() + 1);
 
+      // This month's due = base monthly amount plus any earlier shortfall
+      // carried forward. Whatever of it stays unpaid rolls onto next month.
+      const dueNow = Math.min(num(freshPlan.balance), num(freshPlan.monthlyAmount) + num(freshPlan.carryForward));
+      const nextCarry = Math.min(calc.newBalance, Math.max(0, dueNow - calc.amount));
+
       const updatedPlan = await db.InstallmentPlan.updateOne(
-        { _id: plan.id, shopId: req.shopId },
+        { _id: plan.id, shopId: req.shopId, balance: num(freshPlan.balance) },
         {
           paid: calc.newPaid,
           balance: calc.newBalance,
           status: calc.newStatus,
+          carryForward: nextCarry,
           lastInstallmentPaymentAt: new Date().toISOString(),
           nextDueDate: calc.newStatus === 'Paid' ? 'Completed' : pakistanDateString(nextDue),
         }
       );
+
+      // The balance moved between our read and write (a concurrent payment).
+      // Abort so the same money is not collected twice against one plan.
+      if (!updatedPlan) {
+        const error = new Error('This plan was just updated by another payment. Please review the balance and try again.');
+        error.status = 409;
+        throw error;
+      }
 
       if (plan.saleId || plan.invoiceNo) {
         const saleQuery = plan.saleId
@@ -2317,6 +2361,128 @@ apiRouter.post('/installments/:planId/pay', async (req, res) => {
     return res.status(201).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Failed to record installment payment.' });
+  }
+});
+
+// Records one installment receipt against a plan inside its own transaction:
+// fresh read, balance-guarded update, carry-forward of any unpaid monthly due,
+// linked sale sync, payment + ledger rows, and bank balance. Shared by the bulk
+// "Receive All" route so every plan is settled with the same guarantees.
+async function applyInstallmentReceipt(shopId, user, { planId, amount, method = 'cash', bankName = '', reference = '', note = '', idempotencyKey = '' }) {
+  const cleanMethod = String(method || '').toLowerCase();
+  const cleanBank = String(bankName || '').trim();
+
+  return runInTransaction(async () => {
+    if (idempotencyKey) {
+      const existingPay = await db.InstallmentPayment.findOne({ shopId, idempotencyKey: String(idempotencyKey) });
+      if (existingPay) return { payment: existingPay, duplicate: true };
+    }
+
+    const freshPlan = await db.InstallmentPlan.findOne({ _id: planId, shopId });
+    if (!freshPlan) { const error = new Error('Installment plan not found.'); error.status = 404; throw error; }
+
+    const calc = calculateInstallmentPayment({ plan: freshPlan, amount });
+    if (!calc.valid) { const error = new Error(calc.error); error.status = 400; throw error; }
+
+    const nextDue = new Date(freshPlan.nextDueDate || Date.now());
+    nextDue.setMonth(nextDue.getMonth() + 1);
+
+    const dueNow = Math.min(num(freshPlan.balance), num(freshPlan.monthlyAmount) + num(freshPlan.carryForward));
+    const nextCarry = Math.min(calc.newBalance, Math.max(0, dueNow - calc.amount));
+
+    const updatedPlan = await db.InstallmentPlan.updateOne(
+      { _id: freshPlan.id, shopId, balance: num(freshPlan.balance) },
+      {
+        paid: calc.newPaid,
+        balance: calc.newBalance,
+        status: calc.newStatus,
+        carryForward: nextCarry,
+        lastInstallmentPaymentAt: new Date().toISOString(),
+        nextDueDate: calc.newStatus === 'Paid' ? 'Completed' : pakistanDateString(nextDue),
+      }
+    );
+    if (!updatedPlan) { const error = new Error('This plan was just updated by another payment. Please review the balance and try again.'); error.status = 409; throw error; }
+
+    if (freshPlan.saleId || freshPlan.invoiceNo) {
+      const saleQuery = freshPlan.saleId ? { _id: freshPlan.saleId, shopId } : { invoiceNo: freshPlan.invoiceNo, shopId };
+      await db.Sale.updateOne(saleQuery, { paid: calc.newPaid, balance: calc.newBalance, status: calc.newBalance === 0 ? 'Paid' : 'Active plan' });
+    }
+
+    const receiptNo = 'KHP-' + String(Date.now()).slice(-6);
+    const payment = await db.InstallmentPayment.create({
+      shopId, receiptNo, planId: freshPlan.id, saleId: freshPlan.saleId || '', customerId: freshPlan.customerId || '',
+      customerName: freshPlan.customerName, amount: calc.amount, method: cleanMethod,
+      bankName: cleanMethod === 'bank' ? cleanBank : '', reference: String(reference || '').trim(),
+      note: String(note || '').trim(), idempotencyKey: String(idempotencyKey || ''), receivedBy: user.name,
+    });
+
+    if (cleanMethod === 'bank') {
+      const bankAcc = await db.BankAccount.findOne({ shopId, bankName: cleanBank });
+      if (!bankAcc || bankAcc.active === false) { const error = new Error('Select an active bank account.'); error.status = 400; throw error; }
+      await db.BankAccount.updateOne({ _id: bankAcc.id, shopId }, { balance: signedNum(bankAcc.balance) + calc.amount });
+    }
+
+    await db.FinancialTransaction.create({
+      shopId, txNo: 'FIN-' + String(Date.now()).slice(-6), type: 'installment_receipt', direction: 'in',
+      amount: calc.amount, method: cleanMethod, bankName: cleanMethod === 'bank' ? cleanBank : '',
+      reference: receiptNo, partyName: freshPlan.customerName, relatedId: freshPlan.planNo || freshPlan.invoiceNo,
+      note: `Installment payment (${receiptNo}) from ${freshPlan.customerName}`, createdBy: user.name,
+    });
+
+    await logAudit(shopId, user, 'installment_payment_received', 'InstallmentPayment', payment.id,
+      `Received Rs. ${calc.amount.toLocaleString()} from ${freshPlan.customerName} (${receiptNo})`);
+
+    return { payment, plan: updatedPlan };
+  });
+}
+
+// Bulk "Receive All": collect this month's due from several active plans in one
+// action. Each plan is settled independently, so one failure never blocks the
+// rest; any amount short of a plan's due carries onto its next month.
+apiRouter.post('/installments/receive-all', async (req, res) => {
+  try {
+    const { method = 'cash', bankName = '', note = '', items = [], idempotencyKey } = req.body || {};
+    const cleanMethod = String(method || '').toLowerCase();
+    const cleanBank = String(bankName || '').trim();
+
+    if (!['cash', 'bank'].includes(cleanMethod) || (cleanMethod === 'bank' && !cleanBank)) {
+      return res.status(400).json({ error: 'Choose cash or a bank account for the collection.' });
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'Select at least one installment plan to receive.' });
+    }
+
+    const results = [];
+    for (const item of items) {
+      const planId = String(item?.planId || '').trim();
+      const payAmount = num(item?.amount);
+      if (!planId || payAmount <= 0) {
+        results.push({ planId, ok: false, error: 'A positive amount is required.' });
+        continue;
+      }
+      // Scope the idempotency key per plan so a retried batch never double-posts
+      // a plan, yet distinct plans in the same batch each record their payment.
+      const key = idempotencyKey ? `${String(idempotencyKey)}-${planId}` : '';
+      try {
+        const outcome = await applyInstallmentReceipt(req.shopId, req.user, {
+          planId, amount: payAmount, method: cleanMethod, bankName: cleanBank, note, idempotencyKey: key,
+        });
+        results.push({ planId, ok: true, duplicate: Boolean(outcome.duplicate), payment: outcome.payment, plan: outcome.plan });
+      } catch (err) {
+        results.push({ planId, ok: false, error: err?.message || 'Could not record this payment.' });
+      }
+    }
+
+    const received = results.filter((r) => r.ok && !r.duplicate);
+    const totalReceived = received.reduce((sum, r) => sum + num(r.payment?.amount), 0);
+    return res.json({
+      results,
+      receivedCount: received.length,
+      failedCount: results.filter((r) => !r.ok).length,
+      totalReceived,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Failed to record installment receipts.' });
   }
 });
 
@@ -3145,7 +3311,7 @@ apiRouter.post('/suppliers/:id/pay', async (req, res) => {
       return res.status(404).json({ error: 'Supplier not found.' });
     }
 
-    const { amount, method = 'cash', bankName = '', reference = '', note = '' } = req.body || {};
+    const { amount, method = 'cash', bankName = '', reference = '', note = '', idempotencyKey } = req.body || {};
     const payAmt = num(amount);
     const cleanMethod = String(method || '').toLowerCase();
     const cleanBank = String(bankName || '').trim();
@@ -3156,12 +3322,32 @@ apiRouter.post('/suppliers/:id/pay', async (req, res) => {
       });
     }
 
+    // A retried request (e.g. lost response) reuses its key, so a payment is
+    // never recorded twice.
+    if (idempotencyKey) {
+      const existingTx = await db.FinancialTransaction.findOne({
+        shopId: req.shopId, type: 'supplier_payment', idempotencyKey: String(idempotencyKey),
+      });
+      if (existingTx) return res.json({ supplier: sup, transaction: existingTx, duplicate: true });
+    }
+
     const result = await runInTransaction(async () => {
-      const nextBalance = Math.max(0, num(sup.balancePayable) - payAmt);
+      // Re-read inside the transaction so two payments arriving at once cannot
+      // both reduce the payable from the same stale figure. The conditional
+      // update then rejects a write made against a balance that already moved.
+      const freshSup = await db.Supplier.findOne({ _id: sup.id, shopId: req.shopId });
+      if (!freshSup) { const error = new Error('Supplier not found.'); error.status = 404; throw error; }
+      if (payAmt > num(freshSup.balancePayable)) {
+        const error = new Error(`Payment exceeds the current payable of Rs. ${num(freshSup.balancePayable).toLocaleString()}.`); error.status = 400; throw error;
+      }
+      const nextBalance = Math.max(0, num(freshSup.balancePayable) - payAmt);
       const updatedSup = await db.Supplier.updateOne(
-        { _id: sup.id, shopId: req.shopId },
+        { _id: sup.id, shopId: req.shopId, balancePayable: num(freshSup.balancePayable) },
         { balancePayable: nextBalance }
       );
+      if (!updatedSup) {
+        const error = new Error('This supplier balance was just updated by another payment. Please review and try again.'); error.status = 409; throw error;
+      }
 
       if (cleanMethod === 'bank') {
         const bankAcc = await db.BankAccount.findOne({ shopId: req.shopId, bankName: cleanBank });
@@ -3181,6 +3367,7 @@ apiRouter.post('/suppliers/:id/pay', async (req, res) => {
         partyName: sup.name,
         relatedId: sup.id,
         note: String(note || `Payment to supplier ${sup.name}`).trim(),
+        idempotencyKey: String(idempotencyKey || ''),
         createdBy: req.user.name,
       });
 
@@ -3218,6 +3405,7 @@ apiRouter.post('/expenses', async (req, res) => {
       description = '',
       attachmentName = '',
       attachmentDataUrl = '',
+      idempotencyKey,
     } = req.body || {};
 
     const cleanTitle = String(title || '').trim();
@@ -3232,12 +3420,19 @@ apiRouter.post('/expenses', async (req, res) => {
       return res.status(400).json({ error: 'Expense title and amount (> 0) are required.' });
     }
 
+    // A retried request reuses its key, so one expense is never saved twice.
+    if (idempotencyKey) {
+      const existingExpense = await db.Expense.findOne({ shopId: req.shopId, idempotencyKey: String(idempotencyKey) });
+      if (existingExpense) return res.status(200).json({ expense: existingExpense, duplicate: true });
+    }
+
     const expenseNo = 'EXP-' + String(Date.now()).slice(-5);
 
     const result = await runInTransaction(async () => {
       const expense = await db.Expense.create({
         shopId: req.shopId,
         expenseNo,
+        idempotencyKey: String(idempotencyKey || ''),
         title: cleanTitle,
         category: String(category || 'General').trim(),
         date: dateStr,
@@ -3481,43 +3676,57 @@ apiRouter.put('/cheques/:id/status', async (req, res) => {
       },
     ];
 
-    const updated = await db.Cheque.updateOne(
-      { _id: cheque.id, shopId: req.shopId },
-      { status, history }
-    );
-
-    // If transitioning to Cleared for the first time, update bank balance and financial ledger
-    if (prevStatus !== 'Cleared' && status === 'Cleared') {
-      const bankAcc = await db.BankAccount.findOne({
-        shopId: req.shopId,
-        bankName: cheque.bankName,
-      });
-      const delta = cheque.direction === 'received' ? num(cheque.amount) : -num(cheque.amount);
-      if (bankAcc) {
-        await db.BankAccount.updateOne(
-          { _id: bankAcc.id, shopId: req.shopId },
-          { balance: signedNum(bankAcc.balance) + delta }
-        );
+    const result = await runInTransaction(async () => {
+      // Flip the status only if it is still what we read. This makes the whole
+      // route the single winner of a Pending -> Cleared transition, so the bank
+      // credit and ledger entry below run exactly once even if the request is
+      // submitted twice or two land at the same time.
+      const updated = await db.Cheque.updateOne(
+        { _id: cheque.id, shopId: req.shopId, status: prevStatus },
+        { status, history }
+      );
+      if (!updated) {
+        const error = new Error('This cheque was just updated. Refresh and try again.');
+        error.status = 409;
+        throw error;
       }
-      await db.FinancialTransaction.create({
-        shopId: req.shopId,
-        txNo: 'FIN-' + String(Date.now()).slice(-6),
-        type: cheque.direction === 'received' ? 'customer_receipt' : 'supplier_payment',
-        direction: cheque.direction === 'received' ? 'in' : 'out',
-        amount: num(cheque.amount),
-        method: 'cheque',
-        bankName: cheque.bankName,
-        reference: cheque.chequeNo,
-        partyName: cheque.partyName,
-        relatedId: cheque.id,
-        note: `Cheque #${cheque.chequeNo} cleared (${cheque.bankName})`,
-        createdBy: req.user.name,
-      });
-    }
 
-    return res.json({ cheque: updated });
+      // Update bank balance and financial ledger only on the real first
+      // transition to Cleared.
+      if (prevStatus !== 'Cleared' && status === 'Cleared') {
+        const bankAcc = await db.BankAccount.findOne({
+          shopId: req.shopId,
+          bankName: cheque.bankName,
+        });
+        const delta = cheque.direction === 'received' ? num(cheque.amount) : -num(cheque.amount);
+        if (bankAcc) {
+          await db.BankAccount.updateOne(
+            { _id: bankAcc.id, shopId: req.shopId },
+            { balance: signedNum(bankAcc.balance) + delta }
+          );
+        }
+        await db.FinancialTransaction.create({
+          shopId: req.shopId,
+          txNo: 'FIN-' + String(Date.now()).slice(-6),
+          type: cheque.direction === 'received' ? 'customer_receipt' : 'supplier_payment',
+          direction: cheque.direction === 'received' ? 'in' : 'out',
+          amount: num(cheque.amount),
+          method: 'cheque',
+          bankName: cheque.bankName,
+          reference: cheque.chequeNo,
+          partyName: cheque.partyName,
+          relatedId: cheque.id,
+          note: `Cheque #${cheque.chequeNo} cleared (${cheque.bankName})`,
+          createdBy: req.user.name,
+        });
+      }
+
+      return updated;
+    });
+
+    return res.json({ cheque: result });
   } catch (err) {
-    return res.status(500).json({ error: 'Failed to update cheque status.' });
+    return res.status(err.status || 500).json({ error: err.status && err.status < 500 ? err.message : 'Failed to update cheque status.' });
   }
 });
 
@@ -3681,6 +3890,7 @@ apiRouter.post('/finance/transactions', async (req, res) => {
       partyName = '',
       relatedId = '',
       note = '',
+      idempotencyKey,
     } = req.body || {};
 
     const amt = Number(amount);
@@ -3689,6 +3899,14 @@ apiRouter.post('/finance/transactions', async (req, res) => {
     if (!Number.isFinite(amt) || amt <= 0 || type !== 'customer_receipt' || direction !== 'in' ||
         !['cash', 'bank'].includes(method) || !cleanInvoice || (method === 'bank' && !cleanBank)) {
       return res.status(400).json({ error: 'A customer receipt needs a positive amount, invoice, valid inflow direction, and cash or a selected bank.' });
+    }
+
+    // A retried request reuses its key, so one receipt is never applied twice.
+    if (idempotencyKey) {
+      const existingTx = await db.FinancialTransaction.findOne({
+        shopId: req.shopId, type: 'customer_receipt', idempotencyKey: String(idempotencyKey),
+      });
+      if (existingTx) return res.json({ transaction: existingTx, duplicate: true });
     }
 
     const result = await runInTransaction(async () => {
@@ -3725,7 +3943,7 @@ apiRouter.post('/finance/transactions', async (req, res) => {
       const transaction = await db.FinancialTransaction.create({
         shopId: req.shopId, txNo: 'FIN-' + String(Date.now()).slice(-6), type, direction, amount: amt,
         method, bankName: cleanBank, reference: String(reference || '').trim(), partyName: String(partyName || '').trim(),
-        relatedId: cleanInvoice, note: String(note || '').trim(), createdBy: req.user.name,
+        relatedId: cleanInvoice, note: String(note || '').trim(), idempotencyKey: String(idempotencyKey || ''), createdBy: req.user.name,
       });
       return { transaction };
     });

@@ -46,7 +46,13 @@ const userSchema = new Schema(
   },
   { timestamps: true }
 );
-userSchema.index({ shopId: 1, email: 1 }, { unique: true });
+// An email identifies exactly one account across the whole platform. Login,
+// password reset, and every account-creation route look users up by email
+// alone, so the uniqueness constraint must be global — not per shop. A
+// per-shop index would let the same email exist in two shops, which those
+// email-only lookups cannot disambiguate.
+userSchema.index({ email: 1 }, { unique: true });
+userSchema.index({ shopId: 1 });
 
 const productSchema = new Schema(
   {
@@ -160,7 +166,10 @@ const saleSchema = new Schema(
   },
   { timestamps: true }
 );
-saleSchema.index({ shopId: 1, invoiceNo: 1 });
+// Invoice numbers must be unique within a shop. The generator derives the next
+// number from the highest existing one and retries on a duplicate-key error, so
+// this constraint is both the safety net and what makes that retry converge.
+saleSchema.index({ shopId: 1, invoiceNo: 1 }, { unique: true });
 saleSchema.index({ shopId: 1, createdAt: -1 });
 
 const installmentPlanSchema = new Schema(
@@ -169,7 +178,6 @@ const installmentPlanSchema = new Schema(
     planNo: { type: String, required: true },
     saleId: { type: String, default: '' },
     invoiceNo: { type: String, default: '' },
-    padNo: { type: String, default: '' },
     customerId: { type: String, default: '' },
     customerName: { type: String, required: true },
     installmentDetails: { type: Schema.Types.Mixed, default: {} },
@@ -189,6 +197,9 @@ const installmentPlanSchema = new Schema(
     months: { type: Number, default: 12 },
     monthlyAmount: { type: Number, default: 0 },
     installmentPercent: { type: Number, default: 0 },
+    // Unpaid part of an earlier month's installment, carried onto the next
+    // month's due. Zero means the plan is current on its monthly schedule.
+    carryForward: { type: Number, default: 0 },
     startDate: { type: String, default: '' },
     nextDueDate: { type: String, default: '' },
     status: { type: String, default: 'Active' },
@@ -284,6 +295,7 @@ const expenseSchema = new Schema(
     attachmentDataUrl: { type: String, default: '' },
     addedBy: { type: String, default: '' },
     auditHistory: { type: Array, default: [] },
+    idempotencyKey: { type: String, default: '' },
   },
   { timestamps: true }
 );
@@ -331,6 +343,7 @@ const financialTransactionSchema = new Schema(
     relatedId: { type: String, default: '' },
     note: { type: String, default: '' },
     createdBy: { type: String, default: '' },
+    idempotencyKey: { type: String, default: '' },
   },
   { timestamps: true }
 );
