@@ -105,11 +105,18 @@ async function processInstallmentReminders(shop, plans, paidPlanIdsThisMonth, da
 }
 
 export function shouldSendInstallmentReminder(plan, dateKey, monthKey, hour, paymentRecordedThisMonth = false) {
+  // Reminders run on a calendar-month cycle: they start on the 1st of every
+  // month and repeat each morning until this month's installment is paid,
+  // regardless of the day the plan was purchased on.
   if (hour !== '08') return false;
   if (paymentRecordedThisMonth) return false;
   if (Number(plan.balance || 0) <= 0 || !plan.whatsappReminderEnabled || !plan.whatsappReminderConsent) return false;
-  if (!plan.nextDueDate || plan.nextDueDate === 'Completed' || plan.nextDueDate > dateKey) return false;
+  if (plan.nextDueDate === 'Completed') return false;
   if (plan.lastWhatsAppReminderDate === dateKey) return false;
+  // Skip the calendar month the plan was created in — the advance covers it, so
+  // the first monthly reminder lands on the 1st of the following month.
+  const startMonth = String(plan.startDate || '').slice(0, 7);
+  if (startMonth && startMonth === monthKey) return false;
   if (plan.lastInstallmentPaymentAt) {
     const paymentDate = pakistanDateParts(new Date(plan.lastInstallmentPaymentAt));
     if (`${paymentDate.year}-${paymentDate.month}` === monthKey) return false;
