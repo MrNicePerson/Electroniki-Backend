@@ -1956,6 +1956,8 @@ apiRouter.post('/installments/plans', async (req, res) => {
       product,
       total,
       advance,
+      alreadyPaid,
+      monthsPaid,
       months,
       startDate,
     } = req.body || {};
@@ -1963,22 +1965,29 @@ apiRouter.post('/installments/plans', async (req, res) => {
     const cleanName = String(name || '').trim();
     const totalAmt = num(total);
     const advAmt = num(advance);
+    const alreadyPaidAmt = Math.max(0, num(alreadyPaid));
     const durMonths = Math.floor(num(months) || 12);
+    const monthsPaidCount = Math.max(0, Math.floor(num(monthsPaid)));
     const planDate = startDate || pakistanDateString();
 
     if (!cleanName || !Number.isFinite(Number(total)) || !Number.isFinite(Number(advance)) ||
         totalAmt <= 0 || advAmt < 0 || advAmt > totalAmt || durMonths < 1 || durMonths > 60 ||
+        monthsPaidCount > durMonths || (advAmt + alreadyPaidAmt) > totalAmt ||
         !isValidDateOnly(planDate)) {
       return res.status(400).json({
-        error: 'Enter a customer, valid plan amount, advance within the total, 1–60 months, and a valid start date.',
+        error: 'Enter a customer, valid plan amount, advance plus already-paid within the total, months paid within the duration, 1–60 months, and a valid start date.',
       });
     }
 
-    const balance = Math.max(0, totalAmt - advAmt);
-    const monthly = Math.round(balance / durMonths);
+    // paid = advance taken at plan start + any installments already collected on an existing khata
+    const paidSoFar = advAmt + alreadyPaidAmt;
+    const balance = Math.max(0, totalAmt - paidSoFar);
+    // Monthly follows the original schedule (financed amount over full duration)
+    const monthly = Math.round(Math.max(0, totalAmt - advAmt) / durMonths);
     const start = planDate;
+    // Next due advances past the months already paid on an existing khata
     const nextDue = new Date(start);
-    nextDue.setMonth(nextDue.getMonth() + 1);
+    nextDue.setMonth(nextDue.getMonth() + monthsPaidCount + 1);
 
     const result = await runInTransaction(async () => {
       let customer = await db.Customer.findOne({ shopId: req.shopId, name: cleanName });
@@ -2043,7 +2052,7 @@ apiRouter.post('/installments/plans', async (req, res) => {
         total: totalAmt,
         totalCost: Math.round(totalAmt * 0.82),
         initialPaid: advAmt,
-        paid: advAmt,
+        paid: paidSoFar,
         cashCollected: advAmt,
         bankCollected: 0,
         chequeCollected: 0,
@@ -2081,6 +2090,9 @@ apiRouter.post('/installments/plans', async (req, res) => {
           plan: {
             totalAmount: totalAmt,
             advancePaid: advAmt,
+            alreadyPaid: alreadyPaidAmt,
+            monthsPaid: monthsPaidCount,
+            paid: paidSoFar,
             balance,
             months: durMonths,
             monthlyAmount: monthly,
@@ -2099,7 +2111,7 @@ apiRouter.post('/installments/plans', async (req, res) => {
         productSummary: String(product || 'Installment plan').trim(),
         totalAmount: totalAmt,
         advancePaid: advAmt,
-        paid: advAmt,
+        paid: paidSoFar,
         balance,
         months: durMonths,
         monthlyAmount: monthly,
